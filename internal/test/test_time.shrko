@@ -1,0 +1,10 @@
+use fmt
+use times
+
+let start = times.since_ns()
+
+for let i = 0; i < 1000000; i++ {}
+
+let end = times.since_ns() - start
+
+fmt.println("Thoi gian 1 trieu vong lap: {} ns", end)

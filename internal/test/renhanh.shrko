@@ -1,0 +1,10 @@
+let x = 120
+
+use fmt
+if x < 10 {
+	fmt.println("x < 10")
+} else if x > 10 && x < 120 {
+	fmt.println("10 < x < 120")
+} else {
+	fmt.println("x >= 120")
+}

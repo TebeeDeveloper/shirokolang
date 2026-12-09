@@ -1,0 +1,20 @@
+Kiến trúc tổng thể đợt 1 Shiroko:
+Các folder/file: old_architecture/
+Viết bằng: Go
+
+(1): lexer -> parser -> semantic analyzer -> bytecode compiler -> bytecode
+
+(2): bytecode reader -> module analyzer -> module loader -> VM runtime
+
+(1): Kiến trúc compiler - ShiorokoC
+lexer: Bộ tách từ thành token
+parser: Bộ phân tích cú pháp
+semantic analyzer: Bộ kiểm tra ngữ nghĩa
+bytecode compiler: Bộ biên dịch mã byte
+bytecode: mã byte (ghi thành file)
+
+(2): Kiến trúc máy ảo
+bytecode reader: Bộ đọc mã byte
+module analyzer: Bộ phân tích mô-đun
+module loader: Bộ nạp mô-đun rời
+VM runtime: Bộ máy ảo

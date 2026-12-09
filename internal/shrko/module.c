@@ -112,8 +112,12 @@ void *shr_module_sym(ShrModuleTable *tbl, const char *mod_name, const char *sym_
     dlerror();
     void *sym = dlsym(handle, sym_name);
     if (!sym) {
-        const char *err = dlerror();
-        fprintf(stderr, "shrko: dlsym('%s' in '%s') failed: %s\n", sym_name, mod_name, err ? err : "unknown error");
+        const char *dbg = getenv("SHR_DEBUG_DL");
+        if (dbg && dbg[0] != '\0' && strcmp(dbg, "0") != 0) {
+            const char *err = dlerror();
+            fprintf(stderr, "shrko: dlsym('%s' in '%s') failed: %s\n",
+                    sym_name, mod_name, err ? err : "unknown error");
+        }
     }
     return sym;
 }

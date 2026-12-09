@@ -1,0 +1,4 @@
+let chuoi = "Day la chuoi"
+
+use fmt
+fmt.println("chuoi = {}", chuoi)

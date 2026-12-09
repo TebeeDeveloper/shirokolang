@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "../opcode.h"
 
 #define SHRBC_MAGIC_0 'S'
 #define SHRBC_MAGIC_1 'H'
@@ -11,66 +12,6 @@
 #define SHRBC_MAGIC_3 'C'
 
 #define SHRBC_FUNC_ELLIPSIS 0x01u
-
-enum {
-    OP_NOP = 0x00,
-    OP_GC  = 0x01,
-    OP_MOV_I32 = 0x10,
-    OP_MOV_I64,
-    OP_MOV_U32,
-    OP_MOV_U64,
-    OP_MOV_F32,
-    OP_MOV_F64,
-    OP_MOV_BYTE,
-    OP_MOV_BOOL,
-    OP_MOV_RODATA,
-    OP_COPY_SLOT,
-    OP_ADD_I32 = 0x20,
-    OP_ADD_I64,
-    OP_ADD_U32,
-    OP_ADD_U64,
-    OP_ADD_F32,
-    OP_ADD_F64,
-    OP_ADD_BYTE,
-    OP_SUB_I32,
-    OP_SUB_I64,
-    OP_SUB_U32,
-    OP_SUB_U64,
-    OP_SUB_F32,
-    OP_SUB_F64,
-    OP_MUL_I32,
-    OP_MUL_I64,
-    OP_MUL_U32,
-    OP_MUL_U64,
-    OP_MUL_F32,
-    OP_MUL_F64,
-    OP_DIV_I32,
-    OP_DIV_U32,
-    OP_DIV_F32,
-    OP_DIV_F64,
-    OP_MOD_I32,
-    OP_MOD_U32,
-    OP_FMA_I32,
-    OP_FMA_I64,
-    OP_FMA_U32,
-    OP_FMA_U64,
-    OP_FMA_F32,
-    OP_FMA_F64,
-    OP_AND_BOOL,
-    OP_OR_BOOL,
-    OP_JE_I32 = 0x40,
-    OP_JNE_I32,
-    OP_JL_I32,
-    OP_JLE_I32,
-    OP_JG_I32,
-    OP_JGE_I32,
-    OP_JE_BOOL,
-    OP_JMP,
-    OP_CALL      = 0x50,
-    OP_RET_SLOT  = 0x51,
-    OP_RET_VOID  = 0x52,
-    OP_RET_MULTI = 0x53,
-};
 
 typedef struct {
     uint8_t  magic[4];

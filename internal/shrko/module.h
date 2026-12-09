@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-typedef void (*ShrNativeFn)(ShrVm *vm, uint8_t argc, uint8_t argv, ShrSlot slot);
+typedef void (*ShrNativeFn)(ShrVm *vm, uint8_t argc, uint8_t argv, ShrSlot* slot);
 
 typedef struct {
     char *name;

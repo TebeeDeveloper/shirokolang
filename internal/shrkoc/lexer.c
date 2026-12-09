@@ -24,8 +24,12 @@ static ShrTokenKind kw_or_ident(const char *s, size_t len) {
     if (len == 6 && memcmp(s, "return", 6) == 0) return TOK_KW_RETURN;
     if (len == 3 && memcmp(s, "use", 3) == 0)    return TOK_KW_USE;
     if (len == 3 && memcmp(s, "for", 3) == 0)    return TOK_KW_FOR;
+    if (len == 2 && memcmp(s, "if", 2) == 0)     return TOK_KW_IF;
+    if (len == 4 && memcmp(s, "else", 4) == 0)   return TOK_KW_ELSE;
     if (len == 4 && memcmp(s, "true", 4) == 0)   return TOK_KW_TRUE;
     if (len == 5 && memcmp(s, "false", 5) == 0)  return TOK_KW_FALSE;
+	if (len == 5 && memcmp(s, "break", 5) == 0)  return TOK_KW_BREAK;
+	if (len == 8 && memcmp(s, "continue", 8) == 0) return TOK_KW_CONTINUE;
     return TOK_IDENT;
 }
 
@@ -131,6 +135,14 @@ ShrToken shr_lexer_next(ShrLexer *lx) {
         lx->pos++;
         return (ShrToken){ .kind = TOK_GE, .start = start, .len = 2, .line = line };
     }
+    if (c == '&' && lx->pos < lx->len && lx->src[lx->pos] == '&') {
+            lx->pos++;
+            return (ShrToken){ .kind = TOK_AND_AND, .start = start, .len = 2, .line = line };
+        }
+        if (c == '|' && lx->pos < lx->len && lx->src[lx->pos] == '|') {
+            lx->pos++;
+            return (ShrToken){ .kind = TOK_OR_OR, .start = start, .len = 2, .line = line };
+        }
 
     switch (c) {
         case '(': return (ShrToken){ .kind = TOK_LPAREN,   .start = start, .len = 1, .line = line };
@@ -151,6 +163,7 @@ ShrToken shr_lexer_next(ShrLexer *lx) {
         case '*': return (ShrToken){ .kind = TOK_STAR,     .start = start, .len = 1, .line = line };
         case '/': return (ShrToken){ .kind = TOK_SLASH,    .start = start, .len = 1, .line = line };
         case '%': return (ShrToken){ .kind = TOK_PERCENT,  .start = start, .len = 1, .line = line };
+        case '!': return (ShrToken){ .kind = TOK_BANG,    .start = start, .len = 1, .line = line };
         default:  return (ShrToken){ .kind = TOK_EOF,      .start = start, .len = 1, .line = line };
     }
 }

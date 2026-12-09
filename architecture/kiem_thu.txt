@@ -1,0 +1,17 @@
+Nội dung kiểm thử:
+Tốc độ thực thi 1 triệu (1000000) vòng lặp so với Python
+
+Bảng thống kê lưu tại: docs/So_Sanh_Hieu_Nang_Shiroko_vs_Python.xlsx
+Giá trị thống kê lưu tại: internal/test/*_bench.txt (*: python, shiroko)
+
+Tóm tắt chung:
+Kiểm tra bao gồm thời gian thực thi vòng lặp của Shiroko và Python
+Lập bảng thống kê về hiệu năng thực thi bao gồm:
+	- Trung bình
+	- Trung vị
+	- Nhanh nhất
+	- Chậm nhất
+	- Độ lệch chuẩn
+	- Phân vị 95%
+	- Phân vị 99%
+	- Tổng thời gian

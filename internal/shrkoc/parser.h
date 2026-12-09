@@ -48,6 +48,7 @@ typedef enum {
     EXPR_FN,
     EXPR_LIST,
     EXPR_INDEX,
+    EXPR_UNARY,
 } ShrExprKind;
 
 typedef struct ShrExpr ShrExpr;
@@ -86,6 +87,10 @@ struct ShrExpr {
             ShrExpr *target;
             ShrExpr *idx;
         } index;
+        struct {
+			ShrTokenKind op;
+			ShrExpr *operand;
+		} unary;
     } as;
 };
 
@@ -107,6 +112,9 @@ typedef enum {
     STMT_FOR_COND,
     STMT_FOR_C,
     STMT_FOR_IN,
+    STMT_IF,
+	STMT_BREAK,
+	STMT_CONTINUE,
 } ShrStmtKind;
 
 typedef struct ShrStmt ShrStmt;
@@ -160,6 +168,14 @@ struct ShrStmt {
             ShrStmt *body;
             size_t body_count;
         } for_in;
+        struct {
+        	ShrExpr *cond;
+        	ShrStmt *then_body;
+        	size_t then_count;
+        	ShrStmt *else_stmt;
+        	size_t else_stmt_count;
+        	bool else_is_block;
+        } if_stmt;
     } as;
 };
 

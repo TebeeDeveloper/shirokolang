@@ -1,0 +1,7 @@
+let i = 0
+let x, y = 0, 2
+
+use fmt
+fmt.println("Bien i = {}", i)
+
+fmt.println("Bien x, y = {}, {}", x, y)

@@ -1,0 +1,28 @@
+Nhiệm vụ xây dựng Shiroko (Bản Go):
+1: Xây dựng lexer, parser
+2: Xây dựng semantic analyzer
+3: Xây dựng bytecode compiler
+4: Xây dựng bytecode reader
+5: Xây dựng module analyzer
+6: Xây dựng module loader
+7: Xây dựng VM
+
+Lưu tại: internal/old_architecture
+
+
+Nhiệm vụ xây dựng Shiroko (Bản C):
+1: Xây dựng lexer, parser
+2: Xây dựng semantic analyzer, type checker
+3: Xây dựng bytecode compiler
+4: Xây dựng bytecode loader
+5: Xây dựng module loader
+6: Xây dựng VM
+
+Lưu tại: internal/shrkoc/, internal/shrko/, internal/shrkov.c
+
+Bản Go: thực hiện từ 4/10/2026 - 20/10/2026
+Bản C: thực hiện từ 21/10/2026 - 20/11/2026
+
+
+Nhiệm vụ kiểm thử Shiroko (Bản C), ngày 21/11/2026:
+Đo hiệu năng trên 1 triệu (1000000) vòng lặp so với Python và ghi ra file tại internal/test/, lập bảng thống kê lưu tại docs/

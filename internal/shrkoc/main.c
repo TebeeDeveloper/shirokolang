@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     } else {
         int n = snprintf(default_out, sizeof(default_out), "%s.shrb", input_path);
         if (n < 0 || (size_t)n >= sizeof(default_out)) {
-            fprintf(stderr, "shrkc: output path too long\n");
+            fprintf(stderr, "shrkoc: output path too long\n");
             return 1;
         }
     }
@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
 
     ShrProgramAst prog = {0};
     if (!shr_parse_program(&parser, &prog) || parser.had_error) {
-        fprintf(stderr, "shrkc: parse error in '%s'\n", input_path);
+        fprintf(stderr, "shrkoc: parse error in '%s'\n", input_path);
         shr_program_ast_free(&prog);
         free(src);
         return 1;
@@ -88,12 +88,12 @@ int main(int argc, char **argv) {
     shr_sema_init(&sema);
     if (!shr_sema_analyze(&sema, &prog) || !sema.ok) {
         if (sema.err_line > 0 && sema.err_msg[0] != '\0') {
-            fprintf(stderr, "shrkc: sema error in '%s' line %d: %s\n",
+            fprintf(stderr, "shrkoc: sema error in '%s' line %d: %s\n",
                     input_path, sema.err_line, sema.err_msg);
         } else if (sema.err_msg[0] != '\0') {
-            fprintf(stderr, "shrkc: sema error in '%s': %s\n", input_path, sema.err_msg);
+            fprintf(stderr, "shrkoc: sema error in '%s': %s\n", input_path, sema.err_msg);
         } else {
-            fprintf(stderr, "shrkc: sema error in '%s'\n", input_path);
+            fprintf(stderr, "shrkoc: sema error in '%s'\n", input_path);
         }
         shr_program_ast_free(&prog);
         free(src);
@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
     shr_codegen_init(&cg);
     bool emitted = shr_codegen_emit_program(&cg, &prog);
     if (!emitted) {
-        fprintf(stderr, "shrkc: codegen error in '%s'\n", input_path);
+        fprintf(stderr, "shrkoc: codegen error in '%s'\n", input_path);
         shr_codegen_free(&cg);
         shr_program_ast_free(&prog);
         free(src);
@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
     }
 
     if (!shr_bc_writer_write_file(&cg.bc, output_path)) {
-        fprintf(stderr, "shrkc: failed to write '%s'\n", output_path);
+        fprintf(stderr, "shrkoc: failed to write '%s'\n", output_path);
         shr_codegen_free(&cg);
         shr_program_ast_free(&prog);
         free(src);

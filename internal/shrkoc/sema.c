@@ -1,4 +1,4 @@
-/* shrkc/sema.c */
+/* shrkoc/sema.c */
 #include "sema.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -20,6 +20,55 @@ void shr_sema_fail(ShrSema *s, int line, const char *fmt, ...) {
         vsnprintf(s->err_msg, sizeof(s->err_msg), fmt, args);
         va_end(args);
     }
+}
+
+static const char *type_name(ShrTypeKind t) {
+    switch (t) {
+        case SHR_TY_VOID:   return "void";
+        case SHR_TY_I32:    return "i32";
+        case SHR_TY_I64:    return "i64";
+        case SHR_TY_U32:    return "u32";
+        case SHR_TY_U64:    return "u64";
+        case SHR_TY_F32:    return "f32";
+        case SHR_TY_F64:    return "f64";
+        case SHR_TY_U8:     return "u8";
+        case SHR_TY_BOOL:   return "bool";
+        case SHR_TY_STRING: return "string";
+        case SHR_TY_FN:     return "fn";
+        case SHR_TY_LIST:   return "list";
+        default:            return "unknown";
+    }
+}
+
+static bool is_int_type(ShrTypeKind t) {
+    return t == SHR_TY_I32 || t == SHR_TY_I64 ||
+           t == SHR_TY_U32 || t == SHR_TY_U64 || t == SHR_TY_U8;
+}
+
+static bool is_float_type(ShrTypeKind t) {
+    return t == SHR_TY_F32 || t == SHR_TY_F64;
+}
+
+static bool is_numeric_type(ShrTypeKind t) {
+    return is_int_type(t) || is_float_type(t);
+}
+
+static bool is_cmp_op(ShrTokenKind op) {
+    return op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE ||
+           op == TOK_EQ_EQ || op == TOK_BANG_EQ;
+}
+
+/* Kiểm tra kiểu nghiêm ngặt kiểu C: không tự động ép kiểu ngầm giữa các kiểu khác loại/kích thước */
+static bool strict_types_compatible(ShrTypeKind expected, ShrTypeKind actual) {
+    if (expected == SHR_TY_VOID || actual == SHR_TY_VOID) return false;
+    return expected == actual;
+}
+
+/* Cho phép so sánh cùng nhóm (hoặc bằng nhau tuyệt đối) */
+static bool cmp_types_compatible(ShrTypeKind a, ShrTypeKind b) {
+    if (a == SHR_TY_VOID || b == SHR_TY_VOID) return false;
+    if (a == b) return true;
+    return (is_int_type(a) && is_int_type(b)) || (is_float_type(a) && is_float_type(b));
 }
 
 static int find_var(const ShrSema *s, const char *name, size_t len) {
@@ -66,6 +115,13 @@ static size_t find_closure_in_stmts(const ShrStmt *stmts, size_t count, const ch
         } else if (st->kind == STMT_FOR_IN) {
             size_t r = find_closure_in_stmts(st->as.for_in.body, st->as.for_in.body_count, name, len);
             if (r != SIZE_MAX) return r;
+        } else if (st->kind == STMT_IF) {
+            size_t r = find_closure_in_stmts(st->as.if_stmt.then_body, st->as.if_stmt.then_count, name, len);
+            if (r != SIZE_MAX) return r;
+            if (st->as.if_stmt.else_stmt && st->as.if_stmt.else_stmt_count > 0) {
+                r = find_closure_in_stmts(st->as.if_stmt.else_stmt, st->as.if_stmt.else_stmt_count, name, len);
+                if (r != SIZE_MAX) return r;
+            }
         }
     }
     return SIZE_MAX;
@@ -116,6 +172,134 @@ static ShrTypeList make_single_spec(ShrTypeSpec sp) {
     return res;
 }
 
+static ShrTypeList clone_type_list(const ShrTypeList *src) {
+    ShrTypeList res = {0};
+    if (!src || src->count == 0 || !src->items) return res;
+    res.count = src->count;
+    res.items = malloc(res.count * sizeof(ShrTypeKind));
+    res.specs = calloc(res.count, sizeof(ShrTypeSpec));
+    if (!res.items || !res.specs) {
+        free(res.items);
+        free(res.specs);
+        res.items = nullptr;
+        res.specs = nullptr;
+        res.count = 0;
+        return res;
+    }
+    memcpy(res.items, src->items, res.count * sizeof(ShrTypeKind));
+    if (src->specs) {
+        memcpy(res.specs, src->specs, res.count * sizeof(ShrTypeSpec));
+    } else {
+        for (size_t i = 0; i < res.count; i++) {
+            res.specs[i].kind = res.items[i];
+        }
+    }
+    return res;
+}
+
+static void check_sig_args(ShrSema *s, int line, const ShrFuncSym *fs,
+                           size_t arg_count, const ShrTypeList *arg_types) {
+    if (!s || !fs || !fs->has_sig) return;
+
+    if (arg_count != fs->param_count) {
+        shr_sema_fail(s, line,
+                      "signature mismatch for '%.*s': expected %zu argument(s), got %zu",
+                      (int)fs->name_len, fs->name, fs->param_count, arg_count);
+        return;
+    }
+
+    for (size_t i = 0; i < arg_count; i++) {
+        ShrTypeKind exp = fs->param_types[i];
+        ShrTypeKind act = (arg_types[i].count > 0 && arg_types[i].items)
+                              ? arg_types[i].items[0]
+                              : SHR_TY_VOID;
+        if (!strict_types_compatible(exp, act)) {
+            shr_sema_fail(s, line,
+                          "signature mismatch for '%.*s' argument %zu: expected '%s', got '%s'",
+                          (int)fs->name_len, fs->name, i + 1,
+                          type_name(exp), type_name(act));
+            return;
+        }
+    }
+}
+
+static void register_sig_from_file(ShrSema *s, const char *mod_name, size_t mod_len) {
+    if (!s || !mod_name || mod_len == 0) return;
+
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "../../lib/%.*s.sig", (int)mod_len, mod_name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    rewind(fp);
+    if (sz <= 0 || sz > 1024 * 1024) {
+        fclose(fp);
+        return;
+    }
+
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(fp);
+        return;
+    }
+    size_t nr = fread(buf, 1, (size_t)sz, fp);
+    buf[nr] = '\0';
+    fclose(fp);
+
+    ShrParser sub_p;
+    ShrProgramAst sub_prog;
+    shr_parser_init(&sub_p, buf, nr);
+    sub_p.prog = &sub_prog;
+    if (shr_parse_program(&sub_p, &sub_prog)) {
+        for (size_t f = 0; f < sub_prog.func_count && s->func_count < 256; f++) {
+            const ShrFuncDecl *fn = &sub_prog.funcs[f];
+            size_t full_len = mod_len + 1 + fn->name.len;
+            char *full_name = malloc(full_len + 1);
+            if (!full_name) continue;
+
+            memcpy(full_name, mod_name, mod_len);
+            full_name[mod_len] = '_';
+            memcpy(full_name + mod_len + 1, fn->name.start, fn->name.len);
+            full_name[full_len] = '\0';
+
+            if (!find_func(s, full_name, full_len)) {
+                ShrTypeKind *pt = nullptr;
+                if (fn->param_count > 0 && fn->params) {
+                    pt = malloc(fn->param_count * sizeof(ShrTypeKind));
+                    if (pt) {
+                        for (size_t p = 0; p < fn->param_count; p++) {
+                            pt[p] = fn->params[p].type;
+                        }
+                    }
+                }
+                ShrTypeList rets = (fn->ret_types.count > 0 && fn->ret_types.items)
+                                      ? clone_type_list(&fn->ret_types)
+                                      : make_single_type(SHR_TY_VOID);
+
+                s->funcs[s->func_count++] = (ShrFuncSym){
+                    .name = full_name,
+                    .name_len = full_len,
+                    .func_idx = 0xFFFFu,
+                    .param_types = pt,
+                    .param_count = pt ? fn->param_count : 0,
+                    .ret_types = rets,
+                    .is_native = true,
+                    .has_sig = true,
+                };
+            } else {
+                free(full_name);
+            }
+        }
+    }
+
+    shr_program_ast_free(&sub_prog);
+    free(buf);
+}
+
 static ShrTypeKind promote_bin_type(ShrTypeKind a, ShrTypeKind b) {
     if (a == SHR_TY_F64 || b == SHR_TY_F64) return SHR_TY_F64;
     if (a == SHR_TY_I64 || b == SHR_TY_I64) return SHR_TY_I64;
@@ -151,6 +335,9 @@ static bool expr_uses_ident(const ShrExpr *e, const char *name, size_t len) {
         for (size_t i = 0; i < e->as.call.arg_count; i++) {
             if (expr_uses_ident(e->as.call.args[i], name, len)) return true;
         }
+    }
+    if (e->kind == EXPR_UNARY) {
+        return expr_uses_ident(e->as.unary.operand, name, len);
     }
     return false;
 }
@@ -191,6 +378,13 @@ static bool stmts_use_ident(const ShrStmt *stmts, size_t count, const char *name
         } else if (st->kind == STMT_FOR_IN) {
             if (expr_uses_ident(st->as.for_in.iterable, name, len) ||
                 stmts_use_ident(st->as.for_in.body, st->as.for_in.body_count, name, len)) return true;
+        } else if (st->kind == STMT_IF) {
+            if (expr_uses_ident(st->as.if_stmt.cond, name, len) ||
+                stmts_use_ident(st->as.if_stmt.then_body, st->as.if_stmt.then_count, name, len) ||
+                (st->as.if_stmt.else_stmt && st->as.if_stmt.else_stmt_count > 0 &&
+                    stmts_use_ident(st->as.if_stmt.else_stmt, st->as.if_stmt.else_stmt_count, name, len))) {
+                return true;
+            }
         }
     }
     return false;
@@ -202,24 +396,6 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
 static ShrTypeList infer_expr_types(ShrSema *s, ShrProgramAst *prog, ShrExpr *e) {
     ShrTypeList res = {0};
     if (!e) return res;
-    if (e->inferred_types.count > 0 && e->inferred_types.items) {
-        res.count = e->inferred_types.count;
-        res.items = malloc(res.count * sizeof(ShrTypeKind));
-        res.specs = calloc(res.count, sizeof(ShrTypeSpec));
-        if (res.items && res.specs) {
-            memcpy(res.items, e->inferred_types.items, res.count * sizeof(ShrTypeKind));
-            if (e->inferred_types.specs) {
-                memcpy(res.specs, e->inferred_types.specs, res.count * sizeof(ShrTypeSpec));
-            }
-            return res;
-        }
-        free(res.items);
-        free(res.specs);
-        res.items = nullptr;
-        res.specs = nullptr;
-        res.count = 0;
-        return res;
-    }
 
     switch (e->kind) {
         case EXPR_INT:
@@ -235,14 +411,20 @@ static ShrTypeList infer_expr_types(ShrSema *s, ShrProgramAst *prog, ShrExpr *e)
             res = make_single_type(SHR_TY_STRING);
             break;
         case EXPR_LIST: {
+            ShrTypeKind elem_ty = e->as.list.elem_type ? e->as.list.elem_type : SHR_TY_I32;
             for (size_t i = 0; i < e->as.list.item_count; i++) {
                 ShrTypeList it = infer_expr_types(s, prog, e->as.list.items[i]);
+                if (it.count > 0 && it.items && !strict_types_compatible(elem_ty, it.items[0])) {
+                    shr_sema_fail(s, e->tok.line,
+                                  "list element type mismatch: expected '%s', got '%s'",
+                                  type_name(elem_ty), type_name(it.items[0]));
+                }
                 free(it.items);
                 free(it.specs);
             }
             ShrTypeSpec sp = {0};
             sp.kind = SHR_TY_LIST;
-            sp.elem_type = e->as.list.elem_type;
+            sp.elem_type = elem_ty;
             res = make_single_spec(sp);
             break;
         }
@@ -250,13 +432,22 @@ static ShrTypeList infer_expr_types(ShrSema *s, ShrProgramAst *prog, ShrExpr *e)
             ShrTypeList obj_t = infer_expr_types(s, prog, e->as.index.target);
             ShrTypeList idx_t = infer_expr_types(s, prog, e->as.index.idx);
             ShrTypeKind elem_k = SHR_TY_I32;
+
+            if (idx_t.count > 0 && idx_t.items && !is_int_type(idx_t.items[0])) {
+                shr_sema_fail(s, e->tok.line,
+                              "index expression must be integer, got '%s'",
+                              type_name(idx_t.items[0]));
+            }
+
             if (obj_t.count > 0 && obj_t.items) {
                 if (obj_t.items[0] == SHR_TY_LIST && obj_t.specs) {
                     elem_k = obj_t.specs[0].elem_type ? obj_t.specs[0].elem_type : SHR_TY_I32;
                 } else if (obj_t.items[0] == SHR_TY_STRING) {
                     elem_k = SHR_TY_U8;
                 } else {
-                    shr_sema_fail(s, e->tok.line, "cannot index non-list expression");
+                    shr_sema_fail(s, e->tok.line,
+                                  "cannot index type '%s'",
+                                  type_name(obj_t.items[0]));
                 }
             }
             free(obj_t.items); free(obj_t.specs);
@@ -363,19 +554,51 @@ static ShrTypeList infer_expr_types(ShrSema *s, ShrProgramAst *prog, ShrExpr *e)
         case EXPR_BINARY: {
             ShrTypeList lt = infer_expr_types(s, prog, e->as.binary.lhs);
             ShrTypeList rt = infer_expr_types(s, prog, e->as.binary.rhs);
-            ShrTypeKind lk = (lt.count > 0) ? lt.items[0] : SHR_TY_I32;
-            ShrTypeKind rk = (rt.count > 0) ? rt.items[0] : SHR_TY_I32;
-            ShrTypeKind k = promote_bin_type(lk, rk);
+            ShrTypeKind lk = (lt.count > 0 && lt.items) ? lt.items[0] : SHR_TY_I32;
+            ShrTypeKind rk = (rt.count > 0 && rt.items) ? rt.items[0] : SHR_TY_I32;
+            ShrTypeKind k = SHR_TY_I32;
+
+            if (e->as.binary.op == TOK_AND_AND || e->as.binary.op == TOK_OR_OR) {
+                if (lk != SHR_TY_BOOL || rk != SHR_TY_BOOL) {
+                    shr_sema_fail(s, e->tok.line,
+                                  "logical operator requires 'bool' operands, got '%s' and '%s'",
+                                  type_name(lk), type_name(rk));
+                }
+                k = SHR_TY_BOOL;
+            } else if (is_cmp_op(e->as.binary.op)) {
+                if (!cmp_types_compatible(lk, rk)) {
+                    shr_sema_fail(s, e->tok.line,
+                                  "cannot compare '%s' and '%s'",
+                                  type_name(lk), type_name(rk));
+                }
+                k = SHR_TY_BOOL;
+            } else {
+                if (e->as.binary.op == TOK_PERCENT && (!is_int_type(lk) || !is_int_type(rk))) {
+                    shr_sema_fail(s, e->tok.line, "operator '%%' requires integer operands");
+                }
+                if (!is_numeric_type(lk) || !is_numeric_type(rk)) {
+                    shr_sema_fail(s, e->tok.line,
+                                  "arithmetic operator requires numeric operands, got '%s' and '%s'",
+                                  type_name(lk), type_name(rk));
+                } else if (!strict_types_compatible(lk, rk)) {
+                    shr_sema_fail(s, e->tok.line,
+                                  "strict type mismatch in binary expression: '%s' and '%s'",
+                                  type_name(lk), type_name(rk));
+                }
+                k = promote_bin_type(lk, rk);
+            }
+
             free(lt.items); free(lt.specs);
             free(rt.items); free(rt.specs);
             res = make_single_type(k);
             break;
         }
         case EXPR_CALL: {
+            ShrTypeList *arg_types = calloc(e->as.call.arg_count ? e->as.call.arg_count : 1, sizeof(ShrTypeList));
             for (size_t i = 0; i < e->as.call.arg_count; i++) {
-                ShrTypeList at = infer_expr_types(s, prog, e->as.call.args[i]);
-                free(at.items); free(at.specs);
+                arg_types[i] = infer_expr_types(s, prog, e->as.call.args[i]);
             }
+
             if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT) {
                 size_t cidx = SIZE_MAX;
                 int vidx = find_var(s, e->as.call.callee->tok.start, e->as.call.callee->tok.len);
@@ -385,60 +608,36 @@ static ShrTypeList infer_expr_types(ShrSema *s, ShrProgramAst *prog, ShrExpr *e)
                         cidx = find_closure_idx_by_name(prog, e->as.call.callee->tok.start, e->as.call.callee->tok.len);
                     }
                     if (prog && cidx < prog->closure_count) {
-                        const ShrTypeList *cr = &prog->closures[cidx].ret_types;
-                        if (cr->count > 0 && cr->items) {
-                            res.count = cr->count;
-                            res.items = malloc(res.count * sizeof(ShrTypeKind));
-                            res.specs = calloc(res.count, sizeof(ShrTypeSpec));
-                            if (res.items && res.specs) {
-                                memcpy(res.items, cr->items, res.count * sizeof(ShrTypeKind));
-                                break;
+                        const ShrFuncDecl *cfn = &prog->closures[cidx];
+                        if (e->as.call.arg_count != cfn->user_param_count) {
+                            shr_sema_fail(s, e->tok.line,
+                                          "closure argument count mismatch: expected %zu, got %zu",
+                                          cfn->user_param_count, e->as.call.arg_count);
+                        }
+                        for (size_t i = 0; i < e->as.call.arg_count && i < cfn->user_param_count; i++) {
+                            if (arg_types[i].count > 0 && arg_types[i].items &&
+                                !strict_types_compatible(cfn->params[cfn->capture_count + i].type, arg_types[i].items[0])) {
+                                shr_sema_fail(s, e->tok.line,
+                                              "argument %zu type mismatch: expected '%s', got '%s'",
+                                              i + 1, type_name(cfn->params[cfn->capture_count + i].type),
+                                              type_name(arg_types[i].items[0]));
                             }
-                            free(res.items); free(res.specs);
-                            res.items = nullptr; res.specs = nullptr; res.count = 0;
                         }
-                    }
-                    if (s->vars[vidx].spec.kind == SHR_TY_FN && s->vars[vidx].spec.fn_rets &&
-                        s->vars[vidx].spec.fn_rets->count > 0 && s->vars[vidx].spec.fn_rets->items) {
-                        ShrTypeList *fr = s->vars[vidx].spec.fn_rets;
-                        res.count = fr->count;
-                        res.items = malloc(res.count * sizeof(ShrTypeKind));
-                        res.specs = calloc(res.count, sizeof(ShrTypeSpec));
-                        if (res.items && res.specs) {
-                            memcpy(res.items, fr->items, res.count * sizeof(ShrTypeKind));
-                            break;
+                        if (cfn->ret_types.count > 0 && cfn->ret_types.items) {
+                            res = clone_type_list(&cfn->ret_types);
                         }
-                        free(res.items); free(res.specs);
-                        res.items = nullptr; res.specs = nullptr; res.count = 0;
+                    } else if (s->vars[vidx].spec.kind == SHR_TY_FN && s->vars[vidx].spec.fn_rets &&
+                               s->vars[vidx].spec.fn_rets->count > 0 && s->vars[vidx].spec.fn_rets->items) {
+                        res = clone_type_list(s->vars[vidx].spec.fn_rets);
                     }
                 } else {
-                    cidx = find_closure_idx_by_name(prog, e->as.call.callee->tok.start, e->as.call.callee->tok.len);
-                    if (prog && cidx < prog->closure_count) {
-                        const ShrTypeList *cr = &prog->closures[cidx].ret_types;
-                        if (cr->count > 0 && cr->items) {
-                            res.count = cr->count;
-                            res.items = malloc(res.count * sizeof(ShrTypeKind));
-                            res.specs = calloc(res.count, sizeof(ShrTypeSpec));
-                            if (res.items && res.specs) {
-                                memcpy(res.items, cr->items, res.count * sizeof(ShrTypeKind));
-                                break;
-                            }
-                            free(res.items); free(res.specs);
-                            res.items = nullptr; res.specs = nullptr; res.count = 0;
+                    const ShrFuncSym *fs = find_func(s, e->as.call.callee->tok.start, e->as.call.callee->tok.len);
+                    if (fs) {
+                        check_sig_args(s, e->tok.line, fs, e->as.call.arg_count, arg_types);
+                        if (fs->ret_types.count > 0 && fs->ret_types.items) {
+                            res = clone_type_list(&fs->ret_types);
                         }
                     }
-                }
-                const ShrFuncSym *fs = find_func(s, e->as.call.callee->tok.start, e->as.call.callee->tok.len);
-                if (fs && fs->ret_types.count > 0 && fs->ret_types.items) {
-                    res.count = fs->ret_types.count;
-                    res.items = malloc(res.count * sizeof(ShrTypeKind));
-                    res.specs = calloc(res.count, sizeof(ShrTypeSpec));
-                    if (res.items && res.specs) {
-                        memcpy(res.items, fs->ret_types.items, res.count * sizeof(ShrTypeKind));
-                        break;
-                    }
-                    free(res.items); free(res.specs);
-                    res.items = nullptr; res.specs = nullptr; res.count = 0;
                 }
             } else if (e->as.call.callee && e->as.call.callee->kind == EXPR_MEMBER) {
                 char sym_buf[128];
@@ -453,27 +652,46 @@ static ShrTypeList infer_expr_types(ShrSema *s, ShrProgramAst *prog, ShrExpr *e)
                     p += mem.len;
                     sym_buf[p] = '\0';
                     const ShrFuncSym *fs = find_func(s, sym_buf, p);
-                    if (fs && fs->ret_types.count > 0 && fs->ret_types.items) {
-                        res.count = fs->ret_types.count;
-                        res.items = malloc(res.count * sizeof(ShrTypeKind));
-                        res.specs = calloc(res.count, sizeof(ShrTypeSpec));
-                        if (res.items && res.specs) {
-                            memcpy(res.items, fs->ret_types.items, res.count * sizeof(ShrTypeKind));
-                            break;
+                    if (fs) {
+                        check_sig_args(s, e->tok.line, fs, e->as.call.arg_count, arg_types);
+                        if (fs->ret_types.count > 0 && fs->ret_types.items) {
+                            res = clone_type_list(&fs->ret_types);
                         }
-                        free(res.items); free(res.specs);
-                        res.items = nullptr; res.specs = nullptr; res.count = 0;
                     }
                 }
-                res = make_single_type(SHR_TY_VOID);
-                break;
             }
-            res = make_single_type(SHR_TY_VOID);
+
+            for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                free(arg_types[i].items);
+                free(arg_types[i].specs);
+            }
+            free(arg_types);
+
+            if (res.count == 0) {
+                res = make_single_type(SHR_TY_VOID);
+            }
             break;
         }
         case EXPR_MEMBER:
             res = make_single_type(SHR_TY_I32);
             break;
+        case EXPR_UNARY: {
+            ShrTypeList ot = infer_expr_types(s, prog, e->as.unary.operand);
+            ShrTypeKind ok = (ot.count > 0 && ot.items) ? ot.items[0] : SHR_TY_I32;
+            if (e->as.unary.op == TOK_BANG) {
+                if (ok != SHR_TY_BOOL) {
+                    shr_sema_fail(s, e->tok.line,
+                                  "operator '!' requires 'bool', got '%s'",
+                                  type_name(ok));
+                }
+                free(ot.items); free(ot.specs);
+                res = make_single_type(SHR_TY_BOOL);
+            } else {
+                free(ot.items); free(ot.specs);
+                res = make_single_type(ok);
+            }
+            break;
+        }
     }
 
     if (res.count > 0 && res.items && res.specs) {
@@ -568,6 +786,7 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
                         if (src_v >= 0) {
                             c_idx = s->vars[src_v].closure_func_idx;
                             sp = s->vars[src_v].spec;
+                            tk = s->vars[src_v].type;
                         }
                     }
                 }
@@ -594,16 +813,34 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
             }
             for (size_t k = 0; k < st->as.assign_multi.target_count; k++) {
                 ShrTypeList tt = infer_expr_types(s, prog, st->as.assign_multi.targets[k]);
+                if (k < rhs_n && rhs_t && tt.count > 0 && tt.items &&
+                    !strict_types_compatible(tt.items[0], rhs_t[k])) {
+                    shr_sema_fail(s, ln,
+                                  "assign type mismatch: cannot assign '%s' to '%s'",
+                                  type_name(rhs_t[k]), type_name(tt.items[0]));
+                }
                 free(tt.items); free(tt.specs);
             }
             free(rhs_t);
         } else if (st->kind == STMT_COMPOUND_ASSIGN) {
             ShrTypeList tt = infer_expr_types(s, prog, st->as.compound_assign.target);
             ShrTypeList vt = infer_expr_types(s, prog, st->as.compound_assign.value);
+            ShrTypeKind tk = (tt.count > 0 && tt.items) ? tt.items[0] : SHR_TY_I32;
+            ShrTypeKind vk = (vt.count > 0 && vt.items) ? vt.items[0] : SHR_TY_I32;
+            if (!is_numeric_type(tk) || !is_numeric_type(vk) || !strict_types_compatible(tk, vk)) {
+                shr_sema_fail(s, st->as.compound_assign.target ? st->as.compound_assign.target->tok.line : 0,
+                              "compound assignment type mismatch: '%s' and '%s'",
+                              type_name(tk), type_name(vk));
+            }
             free(tt.items); free(tt.specs);
             free(vt.items); free(vt.specs);
         } else if (st->kind == STMT_INC_DEC) {
             ShrTypeList tt = infer_expr_types(s, prog, st->as.inc_dec.target);
+            if (tt.count > 0 && tt.items && !is_numeric_type(tt.items[0])) {
+                shr_sema_fail(s, st->as.inc_dec.target ? st->as.inc_dec.target->tok.line : 0,
+                              "increment/decrement requires numeric type, got '%s'",
+                              type_name(tt.items[0]));
+            }
             free(tt.items); free(tt.specs);
         } else if (st->kind == STMT_RETURN_MULTI) {
             ShrTypeKind *rhs_t = nullptr;
@@ -617,6 +854,14 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
             } else if (rhs_n != s->cur_ret_types.count) {
                 shr_sema_fail(s, ln, "return count mismatch: expected %zu, got %zu",
                               s->cur_ret_types.count, rhs_n);
+            } else if (rhs_t && s->cur_ret_types.items) {
+                for (size_t r = 0; r < rhs_n; r++) {
+                    if (!strict_types_compatible(s->cur_ret_types.items[r], rhs_t[r])) {
+                        shr_sema_fail(s, ln,
+                                      "return type mismatch at index %zu: expected '%s', got '%s'",
+                                      r + 1, type_name(s->cur_ret_types.items[r]), type_name(rhs_t[r]));
+                    }
+                }
             }
             free(rhs_t);
         } else if (st->kind == STMT_EXPR) {
@@ -627,7 +872,9 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
                 ShrTypeList ct = infer_expr_types(s, prog, st->as.for_cond.cond);
                 free(ct.items); free(ct.specs);
             }
+            s->loop_depth++;
             analyze_stmts_in_scope(s, prog, st->as.for_cond.body, st->as.for_cond.body_count, false);
+            s->loop_depth--;
         } else if (st->kind == STMT_FOR_C) {
             if (st->as.for_c.init) {
                 analyze_stmts_in_scope(s, prog, st->as.for_c.init, 1, false);
@@ -639,12 +886,27 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
             if (st->as.for_c.post) {
                 analyze_stmts_in_scope(s, prog, st->as.for_c.post, 1, false);
             }
+            s->loop_depth++;
             analyze_stmts_in_scope(s, prog, st->as.for_c.body, st->as.for_c.body_count, false);
+            s->loop_depth--;
         } else if (st->kind == STMT_FOR_IN) {
             ShrTypeKind elem_ty = SHR_TY_I32;
+            ShrTypeSpec elem_sp = { .kind = SHR_TY_I32 };
             if (st->as.for_in.iterable) {
                 ShrTypeList it = infer_expr_types(s, prog, st->as.for_in.iterable);
-                if (it.count > 0 && it.items[0] == SHR_TY_STRING) elem_ty = SHR_TY_I32;
+                if (it.count > 0 && it.items) {
+                    if (it.items[0] == SHR_TY_LIST && it.specs) {
+                        elem_ty = it.specs[0].elem_type ? it.specs[0].elem_type : SHR_TY_I32;
+                        elem_sp = (ShrTypeSpec){ .kind = elem_ty };
+                    } else if (it.items[0] == SHR_TY_STRING) {
+                        elem_ty = SHR_TY_U8;
+                        elem_sp = (ShrTypeSpec){ .kind = elem_ty };
+                    } else {
+                        shr_sema_fail(s, st->as.for_in.item_name.line,
+                                      "cannot iterate over type '%s'",
+                                      type_name(it.items[0]));
+                    }
+                }
                 free(it.items); free(it.specs);
             }
             if (s->var_count < 256) {
@@ -654,11 +916,28 @@ static void analyze_stmts_in_scope(ShrSema *s, ShrProgramAst *prog, ShrStmt *stm
                     .name_len = st->as.for_in.item_name.len,
                     .slot = (uint8_t)v_idx,
                     .type = elem_ty,
-                    .spec = (ShrTypeSpec){ .kind = elem_ty },
+                    .spec = elem_sp,
                     .closure_func_idx = SIZE_MAX,
                 };
             }
+            s->loop_depth++;
             analyze_stmts_in_scope(s, prog, st->as.for_in.body, st->as.for_in.body_count, false);
+            s->loop_depth--;
+        } else if (st->kind == STMT_IF) {
+            if (st->as.if_stmt.cond) {
+                ShrTypeList ct = infer_expr_types(s, prog, st->as.if_stmt.cond);
+                free(ct.items);
+                free(ct.specs);
+            }
+            analyze_stmts_in_scope(s, prog, st->as.if_stmt.then_body, st->as.if_stmt.then_count, false);
+            if (st->as.if_stmt.else_stmt && st->as.if_stmt.else_stmt_count > 0) {
+                analyze_stmts_in_scope(s, prog, st->as.if_stmt.else_stmt, st->as.if_stmt.else_stmt_count, false);
+            }
+        } else if (st->kind == STMT_BREAK || st->kind == STMT_CONTINUE) {
+            if (s->loop_depth <= 0) {
+                shr_sema_fail(s, 0, "'%s' outside of loop",
+                              (st->kind == STMT_BREAK) ? "break" : "continue");
+            }
         }
     }
 }
@@ -699,14 +978,31 @@ static void analyze_func_decl(ShrSema *s, ShrProgramAst *prog, ShrFuncDecl *fn) 
 
 bool shr_sema_analyze(ShrSema *s, ShrProgramAst *prog) {
     s->func_count = 0;
+
+    for (size_t u = 0; u < prog->use_count; u++) {
+        register_sig_from_file(s, prog->uses[u].start, prog->uses[u].len);
+    }
+
     for (size_t i = 0; i < prog->func_count && s->func_count < 256; i++) {
         ShrFuncDecl *fn = &prog->funcs[i];
+        ShrTypeKind *pt = nullptr;
+        if (fn->param_count > 0 && fn->params) {
+            pt = malloc(fn->param_count * sizeof(ShrTypeKind));
+            if (pt) {
+                for (size_t p = 0; p < fn->param_count; p++) {
+                    pt[p] = fn->params[p].type;
+                }
+            }
+        }
         s->funcs[s->func_count++] = (ShrFuncSym){
             .name = fn->name.start,
             .name_len = fn->name.len,
             .func_idx = (uint16_t)i,
+            .param_types = pt,
+            .param_count = pt ? fn->param_count : 0,
             .ret_types = fn->ret_types,
             .is_native = false,
+            .has_sig = true,
         };
     }
 

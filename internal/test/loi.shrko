@@ -1,0 +1,3 @@
+use fmt
+let x = 5
+fmt.println(x)

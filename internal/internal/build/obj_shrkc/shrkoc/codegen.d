@@ -1,9 +1,0 @@
-build/obj_shrkc/shrkoc/codegen.o: shrkoc/codegen.c shrkoc/codegen.h \
- shrkoc/sema.h shrkoc/parser.h shrkoc/lexer.h shrkoc/bc_writer.h \
- shrko/vm.h
-shrkoc/codegen.h:
-shrkoc/sema.h:
-shrkoc/parser.h:
-shrkoc/lexer.h:
-shrkoc/bc_writer.h:
-shrko/vm.h:

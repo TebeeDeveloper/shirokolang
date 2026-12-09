@@ -17,6 +17,10 @@ typedef enum {
     TOK_KW_FOR,
     TOK_KW_TRUE,
     TOK_KW_FALSE,
+    TOK_KW_IF,
+    TOK_KW_ELSE,
+	TOK_KW_BREAK,
+	TOK_KW_CONTINUE,
     TOK_LPAREN,     /* ( */
     TOK_RPAREN,     /* ) */
     TOK_LBRACE,     /* { */
@@ -46,6 +50,9 @@ typedef enum {
     TOK_STAR,
     TOK_SLASH,
     TOK_PERCENT,
+    TOK_AND_AND,
+    TOK_OR_OR,
+    TOK_BANG,
 } ShrTokenKind;
 
 typedef struct {

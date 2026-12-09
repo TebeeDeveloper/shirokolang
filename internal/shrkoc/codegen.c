@@ -5,6 +5,15 @@
 #include <string.h>
 
 #define SHR_CG_MAX_CALL_ARGS 32u
+#define SHR_MAX_LOOP_DEPTH   32
+#define SHR_MAX_LOOP_JMPS    128
+
+typedef struct {
+    size_t break_ops[SHR_MAX_LOOP_JMPS];
+    size_t break_count;
+    size_t continue_ops[SHR_MAX_LOOP_JMPS];
+    size_t continue_count;
+} ShrLoopCtx;
 
 void shr_codegen_init(ShrCodegen *cg) {
     memset(cg, 0, sizeof(*cg));
@@ -94,11 +103,24 @@ static void emit_rel_patch(ShrCodegen *cg, size_t op_pos, size_t target_pos) {
     }
 }
 
-static void emit_jmp_rel_to(ShrCodegen *cg, size_t target_pos) {
+static size_t emit_jmp_placeholder(ShrCodegen *cg) {
     size_t op_pos = cg->bc.code_size;
     shr_bc_writer_emit_u8(&cg->bc, OP_JMP);
     shr_bc_writer_emit_u16(&cg->bc, 0);
+    return op_pos;
+}
+
+static void emit_jmp_rel_to(ShrCodegen *cg, size_t target_pos) {
+    size_t op_pos = emit_jmp_placeholder(cg);
     emit_rel_patch(cg, op_pos, target_pos);
+}
+
+static void patch_jump_list(ShrCodegen *cg, const size_t *ops, size_t count, size_t target_pos) {
+    for (size_t i = 0; i < count; i++) {
+        if (ops[i] != SIZE_MAX) {
+            emit_rel_patch(cg, ops[i], target_pos);
+        }
+    }
 }
 
 static size_t find_closure_idx_by_let_name(const ShrStmt *stmts, size_t stmt_count,
@@ -128,6 +150,13 @@ static size_t find_closure_idx_by_let_name(const ShrStmt *stmts, size_t stmt_cou
         } else if (st->kind == STMT_FOR_IN) {
             size_t r = find_closure_idx_by_let_name(st->as.for_in.body, st->as.for_in.body_count, name, len);
             if (r != SIZE_MAX) return r;
+        } else if (st->kind == STMT_IF) {
+            size_t r = find_closure_idx_by_let_name(st->as.if_stmt.then_body, st->as.if_stmt.then_count, name, len);
+            if (r != SIZE_MAX) return r;
+            if (st->as.if_stmt.else_stmt && st->as.if_stmt.else_stmt_count > 0) {
+                r = find_closure_idx_by_let_name(st->as.if_stmt.else_stmt, st->as.if_stmt.else_stmt_count, name, len);
+                if (r != SIZE_MAX) return r;
+            }
         }
     }
     return SIZE_MAX;
@@ -228,10 +257,57 @@ static uint8_t emit_expr_slots(ShrCodegen *cg, const ShrProgramAst *prog,
                                size_t cur_fn_idx, bool cur_is_closure,
                                ShrExpr *e, uint8_t *out_slots);
 
-static size_t emit_cond_jump_to_exit(ShrCodegen *cg, const ShrProgramAst *prog,
-                                     uint16_t fn_base, uint16_t cl_base,
-                                     size_t cur_fn_idx, bool cur_is_closure, ShrExpr *cond) {
-    if (!cond) return SIZE_MAX;
+static size_t emit_cond_exits(ShrCodegen *cg, const ShrProgramAst *prog,
+                              uint16_t fn_base, uint16_t cl_base,
+                              size_t cur_fn_idx, bool cur_is_closure,
+                              ShrExpr *cond, size_t *exit_ops, size_t max_exits) {
+    if (!cond || max_exits == 0) return 0;
+
+    if (cond->kind == EXPR_UNARY && cond->as.unary.op == TOK_BANG) {
+        uint8_t xslot[32] = {0};
+        emit_expr_slots(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, cond->as.unary.operand, xslot);
+        uint8_t zero = alloc_slot(cg);
+        shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+        shr_bc_writer_emit_u8(&cg->bc, zero);
+        shr_bc_writer_emit_i32(&cg->bc, 0);
+
+        size_t op_pos = cg->bc.code_size;
+        shr_bc_writer_emit_u8(&cg->bc, OP_JNE_I32);
+        shr_bc_writer_emit_u8(&cg->bc, xslot[0]);
+        shr_bc_writer_emit_u8(&cg->bc, zero);
+        shr_bc_writer_emit_u16(&cg->bc, 0);
+        exit_ops[0] = op_pos;
+        return 1;
+    }
+
+    if (cond->kind == EXPR_BINARY && cond->as.binary.op == TOK_AND_AND) {
+        size_t n1 = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                   cond->as.binary.lhs, exit_ops, max_exits);
+        size_t n2 = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                   cond->as.binary.rhs, exit_ops + n1, max_exits - n1);
+        return n1 + n2;
+    }
+
+    if (cond->kind == EXPR_BINARY && cond->as.binary.op == TOK_OR_OR) {
+        size_t lhs_exits[32] = {0};
+        size_t n_lhs = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                      cond->as.binary.lhs, lhs_exits, 32);
+
+        size_t skip_rhs_jmp = emit_jmp_placeholder(cg);
+        patch_jump_list(cg, lhs_exits, n_lhs, cg->bc.code_size);
+
+        size_t rhs_exits[32] = {0};
+        size_t n_rhs = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                      cond->as.binary.rhs, rhs_exits, 32);
+
+        emit_rel_patch(cg, skip_rhs_jmp, cg->bc.code_size);
+
+        size_t out_n = 0;
+        for (size_t i = 0; i < n_rhs && out_n < max_exits; i++) {
+            exit_ops[out_n++] = rhs_exits[i];
+        }
+        return out_n;
+    }
 
     if (cond->kind == EXPR_BINARY &&
         (cond->as.binary.op == TOK_LT || cond->as.binary.op == TOK_LE ||
@@ -256,7 +332,8 @@ static size_t emit_cond_jump_to_exit(ShrCodegen *cg, const ShrProgramAst *prog,
         shr_bc_writer_emit_u8(&cg->bc, a[0]);
         shr_bc_writer_emit_u8(&cg->bc, b[0]);
         shr_bc_writer_emit_u16(&cg->bc, 0);
-        return op_pos;
+        exit_ops[0] = op_pos;
+        return 1;
     }
 
     uint8_t cslot[32] = {0};
@@ -270,7 +347,8 @@ static size_t emit_cond_jump_to_exit(ShrCodegen *cg, const ShrProgramAst *prog,
     shr_bc_writer_emit_u8(&cg->bc, cslot[0]);
     shr_bc_writer_emit_u8(&cg->bc, zero);
     shr_bc_writer_emit_u16(&cg->bc, 0);
-    return op_pos;
+    exit_ops[0] = op_pos;
+    return 1;
 }
 
 static uint8_t emit_expr_slots(ShrCodegen *cg, const ShrProgramAst *prog,
@@ -376,7 +454,51 @@ static uint8_t emit_expr_slots(ShrCodegen *cg, const ShrProgramAst *prog,
             out_slots[0] = s;
             return 1;
         }
+        case EXPR_UNARY: {
+            if (e->as.unary.op == TOK_BANG) {
+                uint8_t d = alloc_slot(cg);
+                size_t false_jmps[64] = {0};
+                size_t n_false = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                                 e, false_jmps, 64);
+
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, d);
+                shr_bc_writer_emit_i32(&cg->bc, 1);
+                size_t jmp_end = emit_jmp_placeholder(cg);
+
+                patch_jump_list(cg, false_jmps, n_false, cg->bc.code_size);
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, d);
+                shr_bc_writer_emit_i32(&cg->bc, 0);
+
+                emit_rel_patch(cg, jmp_end, cg->bc.code_size);
+                out_slots[0] = d;
+                return 1;
+            }
+            return 0;
+        }
         case EXPR_BINARY: {
+            if (e->as.binary.op == TOK_AND_AND || e->as.binary.op == TOK_OR_OR) {
+                uint8_t d = alloc_slot(cg);
+                size_t false_jmps[64] = {0};
+                size_t n_false = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                                 e, false_jmps, 64);
+
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, d);
+                shr_bc_writer_emit_i32(&cg->bc, 1);
+                size_t jmp_end = emit_jmp_placeholder(cg);
+
+                patch_jump_list(cg, false_jmps, n_false, cg->bc.code_size);
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, d);
+                shr_bc_writer_emit_i32(&cg->bc, 0);
+
+                emit_rel_patch(cg, jmp_end, cg->bc.code_size);
+                out_slots[0] = d;
+                return 1;
+            }
+
             uint8_t a[32] = {0}, b[32] = {0};
             emit_expr_slots(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, e->as.binary.lhs, a);
             emit_expr_slots(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, e->as.binary.rhs, b);
@@ -508,10 +630,11 @@ static uint8_t emit_expr_slots(ShrCodegen *cg, const ShrProgramAst *prog,
     }
 }
 
-static void emit_stmt_block(ShrCodegen *cg, const ShrProgramAst *prog,
-                            uint16_t fn_base, uint16_t cl_base,
-                            size_t cur_fn_idx, bool cur_is_closure,
-                            const ShrStmt *stmts, size_t stmt_count) {
+static void emit_stmt_block_loops(ShrCodegen *cg, const ShrProgramAst *prog,
+                                   uint16_t fn_base, uint16_t cl_base,
+                                   size_t cur_fn_idx, bool cur_is_closure,
+                                   const ShrStmt *stmts, size_t stmt_count,
+                                   ShrLoopCtx *loop_stack, int loop_depth) {
     for (size_t s = 0; s < stmt_count; s++) {
         const ShrStmt *st = &stmts[s];
 
@@ -642,29 +765,81 @@ static void emit_stmt_block(ShrCodegen *cg, const ShrProgramAst *prog,
                 shr_bc_writer_emit_u8(&cg->bc, res_slot);
             }
         }
+        else if (st->kind == STMT_BREAK) {
+            if (loop_stack && loop_depth > 0) {
+                ShrLoopCtx *ctx = &loop_stack[loop_depth - 1];
+                if (ctx->break_count < SHR_MAX_LOOP_JMPS) {
+                    ctx->break_ops[ctx->break_count++] = emit_jmp_placeholder(cg);
+                }
+            }
+        }
+        else if (st->kind == STMT_CONTINUE) {
+            if (loop_stack && loop_depth > 0) {
+                ShrLoopCtx *ctx = &loop_stack[loop_depth - 1];
+                if (ctx->continue_count < SHR_MAX_LOOP_JMPS) {
+                    ctx->continue_ops[ctx->continue_count++] = emit_jmp_placeholder(cg);
+                }
+            }
+        }
         else if (st->kind == STMT_FOR_COND) {
             size_t loop_start = cg->bc.code_size;
-            size_t exit_op = emit_cond_jump_to_exit(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_cond.cond);
-            emit_stmt_block(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_cond.body, st->as.for_cond.body_count);
-            emit_jmp_rel_to(cg, loop_start);
-            if (exit_op != SIZE_MAX) {
-                emit_rel_patch(cg, exit_op, cg->bc.code_size);
+            size_t exit_ops[64] = {0};
+            size_t n_exits = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                             st->as.for_cond.cond, exit_ops, 64);
+
+            ShrLoopCtx ctx = {0};
+            int next_depth = (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) ? (loop_depth + 1) : loop_depth;
+            if (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) {
+                loop_stack[loop_depth] = ctx;
             }
+            emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                  st->as.for_cond.body, st->as.for_cond.body_count,
+                                  loop_stack, next_depth);
+            if (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) {
+                ctx = loop_stack[loop_depth];
+            }
+
+            size_t continue_target = cg->bc.code_size;
+            patch_jump_list(cg, ctx.continue_ops, ctx.continue_count, continue_target);
+            emit_jmp_rel_to(cg, loop_start);
+
+            size_t loop_end = cg->bc.code_size;
+            patch_jump_list(cg, exit_ops, n_exits, loop_end);
+            patch_jump_list(cg, ctx.break_ops, ctx.break_count, loop_end);
         }
         else if (st->kind == STMT_FOR_C) {
             if (st->as.for_c.init) {
-                emit_stmt_block(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_c.init, 1);
+                emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                      st->as.for_c.init, 1, loop_stack, loop_depth);
             }
             size_t loop_start = cg->bc.code_size;
-            size_t exit_op = emit_cond_jump_to_exit(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_c.cond);
-            emit_stmt_block(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_c.body, st->as.for_c.body_count);
+            size_t exit_ops[64] = {0};
+            size_t n_exits = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                             st->as.for_c.cond, exit_ops, 64);
+
+            ShrLoopCtx ctx = {0};
+            int next_depth = (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) ? (loop_depth + 1) : loop_depth;
+            if (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) {
+                loop_stack[loop_depth] = ctx;
+            }
+            emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                  st->as.for_c.body, st->as.for_c.body_count,
+                                  loop_stack, next_depth);
+            if (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) {
+                ctx = loop_stack[loop_depth];
+            }
+
+            size_t post_target = cg->bc.code_size;
+            patch_jump_list(cg, ctx.continue_ops, ctx.continue_count, post_target);
             if (st->as.for_c.post) {
-                emit_stmt_block(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_c.post, 1);
+                emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                      st->as.for_c.post, 1, loop_stack, loop_depth);
             }
             emit_jmp_rel_to(cg, loop_start);
-            if (exit_op != SIZE_MAX) {
-                emit_rel_patch(cg, exit_op, cg->bc.code_size);
-            }
+
+            size_t loop_end = cg->bc.code_size;
+            patch_jump_list(cg, exit_ops, n_exits, loop_end);
+            patch_jump_list(cg, ctx.break_ops, ctx.break_count, loop_end);
         }
         else if (st->kind == STMT_FOR_IN) {
             uint8_t idx_slot = alloc_slot(cg);
@@ -672,23 +847,54 @@ static void emit_stmt_block(ShrCodegen *cg, const ShrProgramAst *prog,
             shr_bc_writer_emit_u8(&cg->bc, idx_slot);
             shr_bc_writer_emit_i32(&cg->bc, 0);
 
-            int32_t total_len = 0;
-            if (st->as.for_in.iterable && st->as.for_in.iterable->kind == EXPR_STRING) {
-                ShrExpr *ie = st->as.for_in.iterable;
-                total_len = (ie->tok.len >= 2) ? (int32_t)(ie->tok.len - 2) : 0;
+            uint8_t iter_slots[32] = {0};
+            uint8_t iter_n = 0;
+            if (st->as.for_in.iterable) {
+                iter_n = emit_expr_slots(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                         st->as.for_in.iterable, iter_slots);
             }
+            uint8_t iter_slot = (iter_n > 0) ? iter_slots[0] : alloc_slot(cg);
+
             uint8_t len_slot = alloc_slot(cg);
-            shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
-            shr_bc_writer_emit_u8(&cg->bc, len_slot);
-            shr_bc_writer_emit_i32(&cg->bc, total_len);
+            const ShrExpr *it_expr = st->as.for_in.iterable;
+            if (it_expr && it_expr->kind == EXPR_LIST) {
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, len_slot);
+                shr_bc_writer_emit_i32(&cg->bc, (int32_t)it_expr->as.list.item_count);
+            } else if (it_expr && it_expr->kind == EXPR_STRING) {
+                int32_t slen = (it_expr->tok.len >= 2) ? (int32_t)(it_expr->tok.len - 2) : 0;
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, len_slot);
+                shr_bc_writer_emit_i32(&cg->bc, slen);
+            } else if (iter_n > 0) {
+                shr_bc_writer_emit_u8(&cg->bc, OP_LIST_LEN);
+                shr_bc_writer_emit_u8(&cg->bc, len_slot);
+                shr_bc_writer_emit_u8(&cg->bc, iter_slot);
+            } else {
+                shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
+                shr_bc_writer_emit_u8(&cg->bc, len_slot);
+                shr_bc_writer_emit_i32(&cg->bc, 0);
+            }
 
             uint8_t item_slot = alloc_slot(cg);
+            ShrTypeKind item_ty = SHR_TY_I32;
+            if (it_expr && it_expr->inferred_types.count > 0 && it_expr->inferred_types.items) {
+                if (it_expr->inferred_types.items[0] == SHR_TY_LIST && it_expr->inferred_types.specs) {
+                    item_ty = it_expr->inferred_types.specs[0].elem_type
+                                  ? it_expr->inferred_types.specs[0].elem_type
+                                  : SHR_TY_I32;
+                } else if (it_expr->inferred_types.items[0] == SHR_TY_STRING) {
+                    item_ty = SHR_TY_U8;
+                }
+            }
+
+            size_t saved_var_count = cg->var_count;
             if (cg->var_count < 256) {
                 cg->vars[cg->var_count++] = (ShrCgVar){
                     .name = st->as.for_in.item_name.start,
                     .name_len = st->as.for_in.item_name.len,
                     .slot = item_slot,
-                    .type = SHR_TY_I32,
+                    .type = item_ty,
                     .closure_func_idx = SIZE_MAX,
                 };
             }
@@ -700,27 +906,54 @@ static void emit_stmt_block(ShrCodegen *cg, const ShrProgramAst *prog,
             shr_bc_writer_emit_u8(&cg->bc, len_slot);
             shr_bc_writer_emit_u16(&cg->bc, 0);
 
-            shr_bc_writer_emit_u8(&cg->bc, OP_COPY_SLOT);
-            shr_bc_writer_emit_u8(&cg->bc, item_slot);
-            shr_bc_writer_emit_u8(&cg->bc, idx_slot);
+            if (iter_n > 0) {
+                shr_bc_writer_emit_u8(&cg->bc, OP_LIST_GET);
+                shr_bc_writer_emit_u8(&cg->bc, item_slot);
+                shr_bc_writer_emit_u8(&cg->bc, iter_slot);
+                shr_bc_writer_emit_u8(&cg->bc, idx_slot);
+            } else {
+                shr_bc_writer_emit_u8(&cg->bc, OP_COPY_SLOT);
+                shr_bc_writer_emit_u8(&cg->bc, item_slot);
+                shr_bc_writer_emit_u8(&cg->bc, idx_slot);
+            }
 
-            emit_stmt_block(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.for_in.body, st->as.for_in.body_count);
+            ShrLoopCtx ctx = {0};
+            int next_depth = (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) ? (loop_depth + 1) : loop_depth;
+            if (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) {
+                loop_stack[loop_depth] = ctx;
+            }
+            emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                  st->as.for_in.body, st->as.for_in.body_count,
+                                  loop_stack, next_depth);
+            if (loop_stack && loop_depth < SHR_MAX_LOOP_DEPTH) {
+                ctx = loop_stack[loop_depth];
+            }
+
+            size_t post_target = cg->bc.code_size;
+            patch_jump_list(cg, ctx.continue_ops, ctx.continue_count, post_target);
 
             uint8_t one = alloc_slot(cg);
             shr_bc_writer_emit_u8(&cg->bc, OP_MOV_I32);
             shr_bc_writer_emit_u8(&cg->bc, one);
             shr_bc_writer_emit_i32(&cg->bc, 1);
+
             uint8_t next_idx = alloc_slot(cg);
             shr_bc_writer_emit_u8(&cg->bc, OP_ADD_I32);
             shr_bc_writer_emit_u8(&cg->bc, next_idx);
             shr_bc_writer_emit_u8(&cg->bc, idx_slot);
             shr_bc_writer_emit_u8(&cg->bc, one);
+
             shr_bc_writer_emit_u8(&cg->bc, OP_COPY_SLOT);
             shr_bc_writer_emit_u8(&cg->bc, idx_slot);
             shr_bc_writer_emit_u8(&cg->bc, next_idx);
 
             emit_jmp_rel_to(cg, loop_start);
-            emit_rel_patch(cg, exit_op, cg->bc.code_size);
+
+            size_t loop_end = cg->bc.code_size;
+            emit_rel_patch(cg, exit_op, loop_end);
+            patch_jump_list(cg, ctx.break_ops, ctx.break_count, loop_end);
+
+            cg->var_count = saved_var_count;
         }
         else if (st->kind == STMT_RETURN_MULTI) {
             uint8_t ret_slots[64] = {0};
@@ -751,11 +984,43 @@ static void emit_stmt_block(ShrCodegen *cg, const ShrProgramAst *prog,
                 }
             }
         }
+        else if (st->kind == STMT_IF) {
+            size_t else_jmps[64] = {0};
+            size_t n_else = emit_cond_exits(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                            st->as.if_stmt.cond, else_jmps, 64);
+
+            emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                  st->as.if_stmt.then_body, st->as.if_stmt.then_count,
+                                  loop_stack, loop_depth);
+
+            if (st->as.if_stmt.else_stmt && st->as.if_stmt.else_stmt_count > 0) {
+                size_t jmp_to_end_pos = emit_jmp_placeholder(cg);
+
+                patch_jump_list(cg, else_jmps, n_else, cg->bc.code_size);
+
+                emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                                      st->as.if_stmt.else_stmt, st->as.if_stmt.else_stmt_count,
+                                      loop_stack, loop_depth);
+
+                emit_rel_patch(cg, jmp_to_end_pos, cg->bc.code_size);
+            } else {
+                patch_jump_list(cg, else_jmps, n_else, cg->bc.code_size);
+            }
+        }
         else if (st->kind == STMT_EXPR) {
             uint8_t tmp[32] = {0};
             emit_expr_slots(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure, st->as.expr.expr, tmp);
         }
     }
+}
+
+static void emit_stmt_block(ShrCodegen *cg, const ShrProgramAst *prog,
+                            uint16_t fn_base, uint16_t cl_base,
+                            size_t cur_fn_idx, bool cur_is_closure,
+                            const ShrStmt *stmts, size_t stmt_count) {
+    ShrLoopCtx loop_stack[SHR_MAX_LOOP_DEPTH];
+    emit_stmt_block_loops(cg, prog, fn_base, cl_base, cur_fn_idx, cur_is_closure,
+                          stmts, stmt_count, loop_stack, 0);
 }
 
 bool shr_codegen_emit_program(ShrCodegen *cg, const ShrProgramAst *prog) {

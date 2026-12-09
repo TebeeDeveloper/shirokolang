@@ -1,0 +1,12 @@
+let a = 3
+let b = 5
+
+use fmt
+fmt.println("Tong = {}", a + b)
+fmt.println("Hieu = {}", a - b)
+fmt.println("Tich = {}", a * b)
+fmt.println("Thuong = {}", a / b)
+fmt.println("Du = {}", a % b)
+fmt.println("Va (Logic And) = {}", a && b)
+fmt.println("Hoac (Logic Or) = {}", a || b)
+fmt.println("Phu dinh (Not) = {}", !a)

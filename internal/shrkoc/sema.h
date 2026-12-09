@@ -1,4 +1,4 @@
-/* shrkc/sema.h */
+/* shrkoc/sema.h */
 #pragma once
 
 #include "parser.h"
@@ -19,8 +19,11 @@ typedef struct {
     const char *name;
     size_t name_len;
     uint16_t func_idx;
+    ShrTypeKind *param_types;
+    size_t param_count;
     ShrTypeList ret_types;
     bool is_native;
+    bool has_sig;
 } ShrFuncSym;
 
 typedef struct {
@@ -32,6 +35,7 @@ typedef struct {
     bool ok;
     int err_line;
     char err_msg[256];
+    int loop_depth;
 } ShrSema;
 
 void shr_sema_init(ShrSema *s);

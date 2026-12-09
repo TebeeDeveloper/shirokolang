@@ -1,0 +1,4 @@
+let danhsach = []int{1, 2, 3}
+
+use fmt
+fmt.println("danh sach = {}", danhsach)

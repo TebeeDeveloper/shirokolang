@@ -1,0 +1,26 @@
+Kiến trúc hoàn chỉnh Shiroko:
+Các folder/file: shrkoc/, shrko/, shrkov.c
+Viết bằng: C
+
+(1): lexer -> parser -> semantic analyzer -> type checker -> bytecode compiler -> bytecode
+
+(2): bytecode loader -> module loader -> VM runtime
+
+(3): (1) -> (2)
+
+(1): Hệ thống biên dịch Shiroko (ShirokoC)
+lexer: Bộ tách từ thành token
+parser: Bộ phân tích cú pháp
+semantic analyzer: Bộ phân tích ngữ nghĩa
+type checker: Bộ kiểm tra kiểu
+bytecode compiler: Bộ biên dịch mã byte
+bytecode: mã byte (ghi thành file)
+
+(2): Hệ thống máy ảo Shiroko (ShirokoVM)
+bytecode loader: Bộ nạp mã byte
+module loader: Bộ nạp mô-đun
+VM runtime: Bộ máy ảo
+
+(3): Hệ thống ghép nối hoàn thiện (ShirokoV)
+(1): ShirokoC
+(2): ShirokoVM

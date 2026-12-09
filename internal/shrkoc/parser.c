@@ -1,4 +1,4 @@
-/* shrkoc/parser.c */
+/* shrkc/parser.c */
 #include "parser.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -283,13 +283,17 @@ static ShrExpr *parse_primary(ShrParser *p) {
 
         ShrTypeList ret_types = {0};
         if (match(p, TOK_ARROW)) {
-            ShrTypeSpec rsp = parse_type_spec(p);
-            ret_types.count = 1;
-            ret_types.items = malloc(sizeof(ShrTypeKind));
-            ret_types.specs = malloc(sizeof(ShrTypeSpec));
-            if (ret_types.items && ret_types.specs) {
-                ret_types.items[0] = rsp.kind;
-                ret_types.specs[0] = rsp;
+            if (check(p, TOK_LPAREN)) {
+                ret_types = parse_type_list_paren(p);
+            } else {
+                ShrTypeSpec rsp = parse_type_spec(p);
+                ret_types.count = 1;
+                ret_types.items = malloc(sizeof(ShrTypeKind));
+                ret_types.specs = malloc(sizeof(ShrTypeSpec));
+                if (ret_types.items && ret_types.specs) {
+                    ret_types.items[0] = rsp.kind;
+                    ret_types.specs[0] = rsp;
+                }
             }
         }
 
@@ -302,24 +306,24 @@ static ShrExpr *parse_primary(ShrParser *p) {
 
         size_t cidx = SIZE_MAX;
         if (p->prog) {
-                    ShrFuncDecl *tmp = realloc(p->prog->closures,
-                                               (p->prog->closure_count + 1) * sizeof(ShrFuncDecl));
-                    if (tmp) {
-                        p->prog->closures = tmp;
-                        cidx = p->prog->closure_count++;
-                        p->prog->closures[cidx] = (ShrFuncDecl){
-                            .name = (ShrToken){ .kind = TOK_IDENT, .start = t.start, .len = t.len, .line = t.line },
-                            .params = params,
-                            .param_count = param_count,
-                            .user_param_count = param_count,
-                            .captures = nullptr,
-                            .capture_count = 0,
-                            .ret_types = ret_types,
-                            .stmts = body,
-                            .stmt_count = body_count,
-                        };
-                    }
-                }
+            ShrFuncDecl *tmp = realloc(p->prog->closures,
+                                       (p->prog->closure_count + 1) * sizeof(ShrFuncDecl));
+            if (tmp) {
+                p->prog->closures = tmp;
+                cidx = p->prog->closure_count++;
+                p->prog->closures[cidx] = (ShrFuncDecl){
+                    .name = (ShrToken){ .kind = TOK_IDENT, .start = t.start, .len = t.len, .line = t.line },
+                    .params = params,
+                    .param_count = param_count,
+                    .user_param_count = param_count,
+                    .captures = nullptr,
+                    .capture_count = 0,
+                    .ret_types = ret_types,
+                    .stmts = body,
+                    .stmt_count = body_count,
+                };
+            }
+        }
 
         ShrExpr *e = calloc(1, sizeof(ShrExpr));
         if (!e) return nullptr;
@@ -346,8 +350,31 @@ static ShrExpr *parse_primary(ShrParser *p) {
     return nullptr;
 }
 
+static ShrExpr *parse_unary(ShrParser *p) {
+    if (check(p, TOK_BANG)) {
+        ShrToken op_tok = p->cur;
+        advance(p);
+        ShrExpr *operand = parse_unary(p);
+        if (!operand || p->had_error) {
+            shr_expr_free(operand);
+            return nullptr;
+        }
+        ShrExpr *u = calloc(1, sizeof(ShrExpr));
+        if (!u) {
+            shr_expr_free(operand);
+            return nullptr;
+        }
+        u->kind = EXPR_UNARY;
+        u->tok = op_tok;
+        u->as.unary.op = TOK_BANG;
+        u->as.unary.operand = operand;
+        return u;
+    }
+    return parse_primary(p);
+}
+
 static ShrExpr *parse_postfix(ShrParser *p) {
-    ShrExpr *e = parse_primary(p);
+    ShrExpr *e = parse_unary(p);
     if (!e || p->had_error) return e;
 
     for (;;) {
@@ -441,6 +468,8 @@ static int bin_prec(ShrTokenKind k) {
         case TOK_GE:       return 20;
         case TOK_EQ_EQ:
         case TOK_BANG_EQ:  return 15;
+        case TOK_AND_AND:  return 10;
+        case TOK_OR_OR:    return 5;
         default:           return -1;
     }
 }
@@ -512,10 +541,67 @@ static ShrStmt *parse_stmt_block(ShrParser *p, size_t *out_count) {
     return arr;
 }
 
+static ShrStmt parse_if_stmt(ShrParser *p) {
+    ShrStmt st = {0};
+    st.kind = STMT_IF;
+
+    advance(p);
+    ShrExpr *cond = parse_expr(p);
+    if (!cond || p->had_error) {
+        shr_expr_free(cond);
+        return st;
+    }
+
+    size_t then_count = 0;
+    ShrStmt *then_body = nullptr;
+    if (match(p, TOK_LBRACE)) {
+        then_body = parse_stmt_block(p, &then_count);
+        if (!match(p, TOK_RBRACE)) {
+            set_err(p, p->cur.line, "expected '}' after if block");
+        }
+    } else {
+        set_err(p, p->cur.line, "expected '{' after if condition");
+    }
+
+    st.as.if_stmt.cond = cond;
+    st.as.if_stmt.then_body = then_body;
+    st.as.if_stmt.then_count = then_count;
+
+    if (!p->had_error && match(p, TOK_KW_ELSE)) {
+        if (check(p, TOK_KW_IF)) {
+            ShrStmt *nested = malloc(sizeof(ShrStmt));
+            if (nested) {
+                *nested = parse_if_stmt(p);
+                st.as.if_stmt.else_stmt = nested;
+                st.as.if_stmt.else_stmt_count = 1;
+                st.as.if_stmt.else_is_block = false;
+            }
+        } else if (match(p, TOK_LBRACE)) {
+            size_t ecount = 0;
+            ShrStmt *ebody = parse_stmt_block(p, &ecount);
+            if (!match(p, TOK_RBRACE)) {
+                set_err(p, p->cur.line, "expected '}' after else block");
+            }
+            st.as.if_stmt.else_stmt = ebody;
+            st.as.if_stmt.else_stmt_count = ecount;
+            st.as.if_stmt.else_is_block = true;
+        } else {
+            set_err(p, p->cur.line, "expected 'if' or '{' after else");
+        }
+    }
+
+    return st;
+}
+
 static ShrStmt parse_stmt(ShrParser *p) {
     ShrStmt st = {0};
 
+    if (check(p, TOK_KW_IF)) {
+        return parse_if_stmt(p);
+    }
+
     if (check(p, TOK_KW_LET)) {
+        int let_line = p->cur.line;
         advance(p);
         size_t ncap = 4, ncount = 0;
         ShrToken *names = malloc(ncap * sizeof(ShrToken));
@@ -529,9 +615,12 @@ static ShrStmt parse_stmt(ShrParser *p) {
             advance(p);
             if (!match(p, TOK_COMMA)) break;
         }
+        if (ncount == 0) {
+            set_err(p, let_line, "expected variable name after 'let'");
+        }
         size_t ecap = 4, ecount = 0;
         ShrExpr **exprs = malloc(ecap * sizeof(ShrExpr *));
-        if (match(p, TOK_EQ)) {
+        if (!p->had_error && match(p, TOK_EQ)) {
             while (!is_at_end(p) && !p->had_error) {
                 ShrExpr *ex = parse_expr(p);
                 if (!ex || p->had_error) {
@@ -581,10 +670,80 @@ static ShrStmt parse_stmt(ShrParser *p) {
 
     if (check(p, TOK_KW_FOR)) {
         advance(p);
-        ShrStmt *init_st = nullptr;
         if (check(p, TOK_KW_LET)) {
-            init_st = malloc(sizeof(ShrStmt));
-            if (init_st) *init_st = parse_stmt(p);
+            advance(p);
+            if (!check(p, TOK_IDENT)) {
+                set_err(p, p->cur.line, "expected variable name after 'for let'");
+                st.kind = STMT_EXPR;
+                return st;
+            }
+            ShrToken item_tok = p->cur;
+            advance(p);
+
+            if (match(p, TOK_COLON)) {
+                ShrExpr *iterable = parse_expr(p);
+                if (!iterable || p->had_error) {
+                    shr_expr_free(iterable);
+                    st.kind = STMT_EXPR;
+                    return st;
+                }
+                size_t bcount = 0;
+                ShrStmt *body = nullptr;
+                if (match(p, TOK_LBRACE)) {
+                    body = parse_stmt_block(p, &bcount);
+                    if (!match(p, TOK_RBRACE)) {
+                        set_err(p, p->cur.line, "expected '}' after for body");
+                    }
+                } else {
+                    set_err(p, p->cur.line, "expected '{' after for iterable");
+                }
+                st.kind = STMT_FOR_IN;
+                st.as.for_in.item_name = item_tok;
+                st.as.for_in.iterable = iterable;
+                st.as.for_in.body = body;
+                st.as.for_in.body_count = bcount;
+                return st;
+            }
+
+            size_t ncap = 4, ncount = 1;
+            ShrToken *names = malloc(ncap * sizeof(ShrToken));
+            if (names) names[0] = item_tok;
+            while (check(p, TOK_IDENT)) {
+                if (names && ncount == ncap) {
+                    ncap *= 2;
+                    ShrToken *tmp = realloc(names, ncap * sizeof(ShrToken));
+                    if (tmp) names = tmp;
+                }
+                if (names) names[ncount++] = p->cur;
+                advance(p);
+                if (!match(p, TOK_COMMA)) break;
+            }
+            size_t ecap = 4, ecount = 0;
+            ShrExpr **exprs = malloc(ecap * sizeof(ShrExpr *));
+            if (match(p, TOK_EQ)) {
+                while (!is_at_end(p) && !p->had_error) {
+                    ShrExpr *ex = parse_expr(p);
+                    if (!ex || p->had_error) {
+                        shr_expr_free(ex);
+                        break;
+                    }
+                    if (exprs && ecount == ecap) {
+                        ecap *= 2;
+                        ShrExpr **tmp = realloc(exprs, ecap * sizeof(ShrExpr *));
+                        if (tmp) exprs = tmp;
+                    }
+                    if (exprs) exprs[ecount++] = ex;
+                    if (!match(p, TOK_COMMA)) break;
+                }
+            }
+            ShrStmt *init_st = calloc(1, sizeof(ShrStmt));
+            if (init_st) {
+                init_st->kind = STMT_LET_MULTI;
+                init_st->as.let_multi.names = names;
+                init_st->as.let_multi.name_count = ncount;
+                init_st->as.let_multi.exprs = exprs;
+                init_st->as.let_multi.expr_count = ecount;
+            }
             match(p, TOK_SEMI);
             ShrExpr *cond = parse_expr(p);
             match(p, TOK_SEMI);
@@ -607,6 +766,7 @@ static ShrStmt parse_stmt(ShrParser *p) {
             st.as.for_c.body_count = bcount;
             return st;
         }
+
         ShrExpr *cond = parse_expr(p);
         size_t bcount = 0;
         ShrStmt *body = nullptr;
@@ -618,6 +778,18 @@ static ShrStmt parse_stmt(ShrParser *p) {
         st.as.for_cond.cond = cond;
         st.as.for_cond.body = body;
         st.as.for_cond.body_count = bcount;
+        return st;
+    }
+
+    if (check(p, TOK_KW_BREAK)) {
+        advance(p);
+        st.kind = STMT_BREAK;
+        return st;
+    }
+
+    if (check(p, TOK_KW_CONTINUE)) {
+        advance(p);
+        st.kind = STMT_CONTINUE;
         return st;
     }
 
@@ -677,6 +849,73 @@ static ShrStmt parse_stmt(ShrParser *p) {
         return st;
     }
 
+    if (check(p, TOK_COMMA)) {
+        size_t tcap = 4, tcount = 1;
+        ShrExpr **targets = malloc(tcap * sizeof(ShrExpr *));
+        if (!targets) {
+            shr_expr_free(first);
+            st.kind = STMT_EXPR;
+            return st;
+        }
+        targets[0] = first;
+
+        while (match(p, TOK_COMMA)) {
+            ShrExpr *nxt = parse_expr(p);
+            if (!nxt || p->had_error) {
+                shr_expr_free(nxt);
+                for (size_t i = 0; i < tcount; i++) shr_expr_free(targets[i]);
+                free(targets);
+                st.kind = STMT_EXPR;
+                return st;
+            }
+            if (tcount == tcap) {
+                tcap *= 2;
+                ShrExpr **tmp = realloc(targets, tcap * sizeof(ShrExpr *));
+                if (!tmp) {
+                    shr_expr_free(nxt);
+                    for (size_t i = 0; i < tcount; i++) shr_expr_free(targets[i]);
+                    free(targets);
+                    st.kind = STMT_EXPR;
+                    return st;
+                }
+                targets = tmp;
+            }
+            targets[tcount++] = nxt;
+        }
+
+        if (!match(p, TOK_EQ)) {
+            set_err(p, p->cur.line, "expected '=' after comma-separated assignment targets");
+            for (size_t i = 0; i < tcount; i++) shr_expr_free(targets[i]);
+            free(targets);
+            st.kind = STMT_EXPR;
+            return st;
+        }
+
+        size_t vcap = 4, vcount = 0;
+        ShrExpr **vals = malloc(vcap * sizeof(ShrExpr *));
+        while (!is_at_end(p) && !p->had_error) {
+            ShrExpr *v = parse_expr(p);
+            if (!v || p->had_error) {
+                shr_expr_free(v);
+                break;
+            }
+            if (vals && vcount == vcap) {
+                vcap *= 2;
+                ShrExpr **tmp = realloc(vals, vcap * sizeof(ShrExpr *));
+                if (tmp) vals = tmp;
+            }
+            if (vals) vals[vcount++] = v;
+            if (!match(p, TOK_COMMA)) break;
+        }
+
+        st.kind = STMT_ASSIGN_MULTI;
+        st.as.assign_multi.targets = targets;
+        st.as.assign_multi.target_count = tcount;
+        st.as.assign_multi.values = vals;
+        st.as.assign_multi.value_count = vcount;
+        return st;
+    }
+
     st.kind = STMT_EXPR;
     st.as.expr.expr = first;
     return st;
@@ -684,7 +923,7 @@ static ShrStmt parse_stmt(ShrParser *p) {
 
 static ShrFuncDecl parse_top_fn(ShrParser *p) {
     ShrFuncDecl fn = {0};
-    advance(p); /* ăn TOK_KW_FN */
+    advance(p);
     if (check(p, TOK_IDENT)) {
         fn.name = p->cur;
         advance(p);
@@ -717,13 +956,17 @@ static ShrFuncDecl parse_top_fn(ShrParser *p) {
     fn.user_param_count = fn.param_count;
 
     if (match(p, TOK_ARROW)) {
-        ShrTypeSpec rsp = parse_type_spec(p);
-        fn.ret_types.count = 1;
-        fn.ret_types.items = malloc(sizeof(ShrTypeKind));
-        fn.ret_types.specs = malloc(sizeof(ShrTypeSpec));
-        if (fn.ret_types.items && fn.ret_types.specs) {
-            fn.ret_types.items[0] = rsp.kind;
-            fn.ret_types.specs[0] = rsp;
+        if (check(p, TOK_LPAREN)) {
+            fn.ret_types = parse_type_list_paren(p);
+        } else {
+            ShrTypeSpec rsp = parse_type_spec(p);
+            fn.ret_types.count = 1;
+            fn.ret_types.items = malloc(sizeof(ShrTypeKind));
+            fn.ret_types.specs = malloc(sizeof(ShrTypeSpec));
+            if (fn.ret_types.items && fn.ret_types.specs) {
+                fn.ret_types.items[0] = rsp.kind;
+                fn.ret_types.specs[0] = rsp;
+            }
         }
     } else {
         fn.ret_types.count = 1;
@@ -792,6 +1035,9 @@ void shr_expr_free(ShrExpr *e) {
     free(e->inferred_types.items);
     free(e->inferred_types.specs);
     switch (e->kind) {
+        case EXPR_UNARY:
+            shr_expr_free(e->as.unary.operand);
+            break;
         case EXPR_BINARY:
             shr_expr_free(e->as.binary.lhs);
             shr_expr_free(e->as.binary.rhs);
@@ -874,6 +1120,24 @@ void shr_stmt_free(ShrStmt *st) {
             shr_expr_free(st->as.for_in.iterable);
             for (size_t i = 0; i < st->as.for_in.body_count; i++) shr_stmt_free(&st->as.for_in.body[i]);
             free(st->as.for_in.body);
+            break;
+        case STMT_IF:
+            shr_expr_free(st->as.if_stmt.cond);
+            for (size_t i = 0; i < st->as.if_stmt.then_count; i++) {
+                shr_stmt_free(&st->as.if_stmt.then_body[i]);
+            }
+            free(st->as.if_stmt.then_body);
+            if (st->as.if_stmt.else_stmt) {
+                if (st->as.if_stmt.else_is_block) {
+                    for (size_t i = 0; i < st->as.if_stmt.else_stmt_count; i++) {
+                        shr_stmt_free(&st->as.if_stmt.else_stmt[i]);
+                    }
+                    free(st->as.if_stmt.else_stmt);
+                } else {
+                    shr_stmt_free(st->as.if_stmt.else_stmt);
+                    free(st->as.if_stmt.else_stmt);
+                }
+            }
             break;
         default:
             break;
